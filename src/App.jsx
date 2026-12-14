@@ -6,7 +6,12 @@ import {
   Sparkles, Trash2, ChevronDown, Wallet, Gauge, Trophy, ShieldAlert, Shield, Filter,
   ArrowUpRight, ArrowDownRight, Zap, LogOut, Menu, Moon, Sun,SquareArrowOutUpRight,Bitcoin,RotateCw,
   Coins,
-  DollarSign
+  DollarSign,
+  Image as ImageIcon,
+  Upload,
+  Eye,
+  Loader2,
+  ExternalLink
 } from "lucide-react";
 import {
   ResponsiveContainer, AreaChart, Area, XAxis, YAxis, CartesianGrid, Tooltip,
@@ -17,7 +22,7 @@ import { isFirebaseConfigured, auth, db } from "./firebase";
 import FirebaseConfigModal from "./FirebaseConfigModal";
 import AuthPage from "./AuthPage";
 import { 
-  collection, doc, setDoc, deleteDoc, onSnapshot, query, writeBatch 
+  collection, doc, getDoc, setDoc, deleteDoc, onSnapshot, query, writeBatch 
 } from "firebase/firestore";
 import { onAuthStateChanged, signOut } from "firebase/auth";
 import BackToTop from "./backToTop";
@@ -160,12 +165,66 @@ const emptyDraft = (settings) => ({
   mistakes: [],
   notes: "",
   screenshotUrl: "",
+  hasScreenshot: false,
   partials: [],
   entryFee: "",
   exitFee: "",
   isBreakeven: false,
   account: getDefaultAccountName(settings),
 });
+
+async function compressImageToDataUrl(file) {
+  const objectUrl = URL.createObjectURL(file);
+  try {
+    const img = await new Promise((resolve, reject) => {
+      const image = new Image();
+      image.onload = () => resolve(image);
+      image.onerror = () => reject(new Error("Could not read image file."));
+      image.src = objectUrl;
+    });
+
+    const renderScaled = (maxDim, mime, quality) => {
+      const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
+      const width = Math.max(1, Math.round(img.width * scale));
+      const height = Math.max(1, Math.round(img.height * scale));
+      const canvas = document.createElement("canvas");
+      canvas.width = width;
+      canvas.height = height;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) throw new Error("Canvas is not supported in this browser.");
+      ctx.drawImage(img, 0, 0, width, height);
+      return canvas.toDataURL(mime, quality);
+    };
+
+    const webpProbe = renderScaled(1600, "image/webp", 0.8);
+    const mime = webpProbe.startsWith("data:image/webp") ? "image/webp" : "image/jpeg";
+    const maxSafeChars = 680000;
+
+    const attempts = [
+      [1600, 0.82],
+      [1600, 0.72],
+      [1400, 0.65],
+      [1200, 0.58],
+      [1000, 0.5],
+    ];
+
+    let best = mime === "image/webp" ? webpProbe : renderScaled(1600, mime, 0.82);
+    for (const [maxDim, quality] of attempts) {
+      const candidate = renderScaled(maxDim, mime, quality);
+      best = candidate;
+      if (candidate.length <= maxSafeChars) {
+        return candidate;
+      }
+    }
+
+    if (best.length > 900000) {
+      throw new Error("Image is too large even after compression. Please choose a smaller screenshot.");
+    }
+    return best;
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+  }
+}
 
 /* ============================== CALC ENGINE ============================== */
 function assetName(t){ return t.asset === "Custom" ? (t.customAsset || "Custom") : t.asset; }
@@ -724,6 +783,12 @@ export default function TradingJournal() {
   const [settings, setSettings] = useState(DEFAULT_SETTINGS);
   const [loaded, setLoaded] = useState(false);
   const [draft, setDraft] = useState(() => emptyDraft(DEFAULT_SETTINGS));
+  const [pendingImageFile, setPendingImageFile] = useState(null);
+  const [existingImagePreviewUrl, setExistingImagePreviewUrl] = useState("");
+  const [removedExistingImage, setRemovedExistingImage] = useState(false);
+  const [isSavingTrade, setIsSavingTrade] = useState(false);
+  const imageCacheRef = useRef({});
+  const editingTradeIdRef = useRef(null);
   const [timeFilter, setTimeFilter] = useState("All Time");
   const [customStart, setCustomStart] = useState("");
   const [customEnd, setCustomEnd] = useState("");
@@ -889,14 +954,33 @@ export default function TradingJournal() {
     }
   };
 
+  const loadTradeImage = async (trade) => {
+    if (!trade) return "";
+    if (trade.screenshotUrl) return trade.screenshotUrl;
+    if (!user || !trade.id || !trade.hasScreenshot) return "";
+    if (imageCacheRef.current[trade.id]) return imageCacheRef.current[trade.id];
+    const snap = await getDoc(doc(db, "users", user.uid, "tradeImages", trade.id));
+    if (snap.exists() && snap.data()?.dataUrl) {
+      const url = snap.data().dataUrl;
+      imageCacheRef.current[trade.id] = url;
+      return url;
+    }
+    return "";
+  };
+
   const saveTrade = async () => {
+    if (isSavingTrade) return;
     if (!draft.date || !draft.entryTime || !draft.entryPrice || !draft.exitPrice || !draft.size || !draft.direction) {
       showToast("Date, Entry Time, Entry Price, Exit Price, Size, and Direction are required");
       return;
     }
     if (!user) return;
+    setIsSavingTrade(true);
     const activeAccounts = settings.accounts || [];
     const defaultAccountName = getDefaultAccountName(settings);
+    const isEditing = Boolean(draft.id);
+    const tradeId = draft.id || (Date.now().toString(36) + Math.random().toString(36).slice(2, 6));
+
     const record = { 
       ...draft, 
       entryFeePercent: settings.defaultEntryFeePercent !== undefined ? settings.defaultEntryFeePercent : 0.03,
@@ -905,21 +989,40 @@ export default function TradingJournal() {
         ? draft.account 
         : defaultAccountName
     };
+
     try {
-      if (record.id) {
-        const { id, ...data } = record;
-        await setDoc(doc(db, "users", user.uid, "trades", id), data);
-        showToast("Trade updated");
+      if (pendingImageFile) {
+        const compressedDataUrl = await compressImageToDataUrl(pendingImageFile);
+        await setDoc(doc(db, "users", user.uid, "tradeImages", tradeId), {
+          dataUrl: compressedDataUrl,
+          updatedAt: new Date().toISOString(),
+        });
+        imageCacheRef.current[tradeId] = compressedDataUrl;
+        record.hasScreenshot = true;
+        record.screenshotUrl = "";
+      } else if (removedExistingImage) {
+        await deleteDoc(doc(db, "users", user.uid, "tradeImages", tradeId)).catch(() => {});
+        delete imageCacheRef.current[tradeId];
+        record.hasScreenshot = false;
+        record.screenshotUrl = "";
       } else {
-        const newId = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
-        const { id, ...data } = record;
-        await setDoc(doc(db, "users", user.uid, "trades", newId), data);
-        showToast("Trade saved");
+        record.hasScreenshot = Boolean(draft.hasScreenshot || draft.screenshotUrl);
       }
+
+      const { id: _id, screenshotPath: _sp, ...data } = record;
+      await setDoc(doc(db, "users", user.uid, "trades", tradeId), data);
+
+      showToast(isEditing ? "Trade updated" : "Trade saved");
+      editingTradeIdRef.current = null;
       setDraft(emptyDraft(settings));
+      setPendingImageFile(null);
+      setExistingImagePreviewUrl("");
+      setRemovedExistingImage(false);
     } catch (e) {
       console.error("Error saving trade:", e);
-      showToast("Error saving trade");
+      showToast(e?.message?.includes("too large") ? e.message : "Error saving trade");
+    } finally {
+      setIsSavingTrade(false);
     }
   };
 
@@ -953,11 +1056,31 @@ export default function TradingJournal() {
   const duplicateLast = () => {
     if (!trades.length) { showToast("No previous trade to duplicate"); return; }
     const last = trades[trades.length - 1];
-    setDraft({ ...last, id: null, date: new Date().toISOString().slice(0, 10) });
+    editingTradeIdRef.current = null;
+    setDraft({ ...last, id: null, date: new Date().toISOString().slice(0, 10), screenshotUrl: "", hasScreenshot: false });
+    setPendingImageFile(null);
+    setExistingImagePreviewUrl("");
+    setRemovedExistingImage(false);
     showToast("Duplicated previous trade");
   };
 
-  const editTrade = (t) => { setDraft(t); setPage("entry"); };
+  const editTrade = (t) => {
+    editingTradeIdRef.current = t.id;
+    setDraft({ ...emptyDraft(settings), ...t });
+    setPendingImageFile(null);
+    setRemovedExistingImage(false);
+    setExistingImagePreviewUrl(t.screenshotUrl || "");
+    setPage("entry");
+    if (!t.screenshotUrl && t.hasScreenshot) {
+      loadTradeImage(t)
+        .then((url) => {
+          if (editingTradeIdRef.current === t.id && url) {
+            setExistingImagePreviewUrl(url);
+          }
+        })
+        .catch((err) => console.error("Failed to load trade image for edit:", err));
+    }
+  };
 
   const [selectedAccount, setSelectedAccount] = useState("All");
 
@@ -1304,10 +1427,45 @@ export default function TradingJournal() {
             />
           )}
           {page === "entry" && (
-            <EntryPage draft={draft} setDraft={setDraft} onSave={saveTrade} onDuplicate={duplicateLast} onReset={() => setDraft(emptyDraft(settings))} settings={settings} />
+            <EntryPage
+              draft={draft}
+              setDraft={setDraft}
+              onSave={saveTrade}
+              onDuplicate={duplicateLast}
+              onReset={() => {
+                editingTradeIdRef.current = null;
+                setDraft(emptyDraft(settings));
+                setPendingImageFile(null);
+                setExistingImagePreviewUrl("");
+                setRemovedExistingImage(false);
+              }}
+              settings={settings}
+              pendingImageFile={pendingImageFile}
+              setPendingImageFile={(file) => {
+                setPendingImageFile(file);
+                if (file) setRemovedExistingImage(false);
+              }}
+              existingImageUrl={existingImagePreviewUrl}
+              onRemoveExistingImage={() => {
+                if (draft.hasScreenshot || draft.screenshotUrl) setRemovedExistingImage(true);
+                setPendingImageFile(null);
+                setExistingImagePreviewUrl("");
+                setDraft({ ...draft, screenshotUrl: "", hasScreenshot: false });
+              }}
+              isSaving={isSavingTrade}
+              onNotify={showToast}
+            />
           )}
           {page === "history" && (
-            <HistoryPage trades={trades} settings={settings} onEdit={editTrade} onDelete={deleteTrade} lastDeleted={lastDeleted} onUndo={undoDelete} />
+            <HistoryPage
+              trades={trades}
+              settings={settings}
+              onEdit={editTrade}
+              onDelete={deleteTrade}
+              lastDeleted={lastDeleted}
+              onUndo={undoDelete}
+              onLoadImage={loadTradeImage}
+            />
           )}
           {page === "settings" && <SettingsPage settings={settings} onSave={persistSettings} />}
           <BackToTop />
@@ -1801,9 +1959,53 @@ function Field({ label, children, span }) {
   );
 }
 
-function EntryPage({ draft, setDraft, onSave, onDuplicate, onReset, settings }) {
+function EntryPage({
+  draft,
+  setDraft,
+  onSave,
+  onDuplicate,
+  onReset,
+  settings,
+  pendingImageFile,
+  setPendingImageFile,
+  existingImageUrl,
+  onRemoveExistingImage,
+  isSaving,
+  onNotify,
+}) {
   const C = React.useContext(ColorContext);
   const inputStyle = getInputStyle(C);
+  const fileInputRef = useRef(null);
+  const [localPreviewUrl, setLocalPreviewUrl] = useState("");
+  const [isDragging, setIsDragging] = useState(false);
+  const [previewOpen, setPreviewOpen] = useState(false);
+
+  useEffect(() => {
+    if (!pendingImageFile) {
+      setLocalPreviewUrl("");
+      return;
+    }
+    const objUrl = URL.createObjectURL(pendingImageFile);
+    setLocalPreviewUrl(objUrl);
+    return () => URL.revokeObjectURL(objUrl);
+  }, [pendingImageFile]);
+
+  const handleSelectImageFile = (file) => {
+    if (!file) return;
+    if (!file.type || !file.type.startsWith("image/")) {
+      onNotify?.("Please select a valid image file (PNG, JPG, WEBP, GIF).");
+      return;
+    }
+    const maxBytes = 15 * 1024 * 1024;
+    if (file.size > maxBytes) {
+      onNotify?.("Image size must be 15 MB or smaller.");
+      return;
+    }
+    setPendingImageFile(file);
+  };
+
+  const activePreviewUrl = localPreviewUrl || existingImageUrl || draft.screenshotUrl;
+
   const set = (k) => (e) => setDraft({ ...draft, [k]: e.target.value });
   const { net, pnlPercent } = calcPnL(draft, settings);
   const duration = draft.entryTime && draft.exitTime ? calcDurationMin(draft) : 0;
@@ -2097,7 +2299,164 @@ function EntryPage({ draft, setDraft, onSave, onDuplicate, onReset, settings }) 
               ))}
             </div>
           </Field>
-          <Field label="Screenshot Link (optional)"><input style={inputStyle} placeholder="https://..." value={draft.screenshotUrl} onChange={set("screenshotUrl")} /></Field>
+          <Field label="Trade Screenshot (optional)">
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept="image/*"
+              className="hidden"
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                if (file) handleSelectImageFile(file);
+                e.target.value = "";
+              }}
+            />
+            {!activePreviewUrl ? (
+              <div
+                role="button"
+                tabIndex={0}
+                onClick={() => fileInputRef.current?.click()}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    fileInputRef.current?.click();
+                  }
+                }}
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setIsDragging(true);
+                }}
+                onDragLeave={() => setIsDragging(false)}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  setIsDragging(false);
+                  const file = e.dataTransfer.files?.[0];
+                  if (file) handleSelectImageFile(file);
+                }}
+                className="flex items-center gap-3 rounded-xl transition-colors"
+                style={{
+                  padding: "11px 14px",
+                  background: isDragging ? C.amberDim : C.surface2,
+                  border: `1px dashed ${isDragging ? C.amber : C.borderLite}`,
+                  cursor: "pointer",
+                }}
+              >
+                <div
+                  className="flex items-center justify-center rounded-lg flex-shrink-0"
+                  style={{ width: 34, height: 34, background: C.amberDim, color: C.amber }}
+                >
+                  <Upload size={16} />
+                </div>
+                <div className="min-w-0">
+                  <div style={{ fontSize: 13, fontWeight: 600, color: C.text }}>
+                    Click or drop chart screenshot
+                  </div>
+                  <div style={{ fontSize: 11.5, color: C.textFaint }}>
+                    PNG, JPG, WEBP • Auto-compressed & saved in Firestore
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <div
+                className="flex items-center justify-between gap-3 rounded-xl"
+                style={{
+                  padding: "8px 10px",
+                  background: C.surface2,
+                  border: `1px solid ${C.border}`,
+                }}
+              >
+                <div className="flex items-center gap-3 min-w-0">
+                  <button
+                    type="button"
+                    onClick={() => setPreviewOpen(true)}
+                    className="rounded-lg overflow-hidden flex-shrink-0"
+                    style={{
+                      width: 52,
+                      height: 40,
+                      border: `1px solid ${C.borderLite}`,
+                      background: C.bg,
+                      cursor: "pointer",
+                      padding: 0,
+                    }}
+                    title="Preview image"
+                  >
+                    <img
+                      src={activePreviewUrl}
+                      alt="Trade screenshot preview"
+                      style={{ width: "100%", height: "100%", objectFit: "cover" }}
+                    />
+                  </button>
+                  <div className="min-w-0">
+                    <div
+                      style={{
+                        fontSize: 12.5,
+                        fontWeight: 600,
+                        color: C.text,
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                      }}
+                    >
+                      {pendingImageFile ? pendingImageFile.name : "Uploaded screenshot"}
+                    </div>
+                    <div style={{ fontSize: 11, color: C.textFaint }}>
+                      {pendingImageFile
+                        ? `${(pendingImageFile.size / 1024).toFixed(0)} KB • Compresses on save`
+                        : "Saved in Firestore"}
+                    </div>
+                  </div>
+                </div>
+                <div className="flex items-center gap-1.5 flex-shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setPreviewOpen(true)}
+                    className="flex items-center gap-1 rounded-lg"
+                    style={{
+                      padding: "5px 9px",
+                      fontSize: 11.5,
+                      fontWeight: 600,
+                      background: C.amberDim,
+                      border: `1px solid ${C.amberBorder}`,
+                      color: C.amber,
+                      cursor: "pointer",
+                    }}
+                  >
+                    <Eye size={12} /> View
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => fileInputRef.current?.click()}
+                    className="rounded-lg"
+                    style={{
+                      padding: "5px 9px",
+                      fontSize: 11.5,
+                      background: "transparent",
+                      border: `1px solid ${C.border}`,
+                      color: C.textDim,
+                      cursor: "pointer",
+                    }}
+                  >
+                    Replace
+                  </button>
+                  <button
+                    type="button"
+                    onClick={onRemoveExistingImage}
+                    className="rounded-lg"
+                    style={{
+                      padding: "5px 7px",
+                      background: "transparent",
+                      border: `1px solid ${C.border}`,
+                      color: C.red,
+                      cursor: "pointer",
+                    }}
+                    title="Remove screenshot"
+                  >
+                    <Trash2 size={13} />
+                  </button>
+                </div>
+              </div>
+            )}
+          </Field>
         </div>
         <Field label="Mistakes">
           <div className="flex flex-wrap gap-2 mb-6">
@@ -2118,11 +2477,36 @@ function EntryPage({ draft, setDraft, onSave, onDuplicate, onReset, settings }) 
         </Field>
 
         <div className="flex gap-3 mt-6">
-          <button onClick={onSave} className="flex items-center gap-2 rounded-lg" style={{ padding: "10px 20px", background: C.amber, color: "#FFFFFF", fontWeight: 700, fontSize: 13.5, border: "none", cursor: "pointer" }}>
-            <Save size={15} /> {draft.id ? "Update Trade" : "Save Trade"}
+          <button
+            onClick={onSave}
+            disabled={isSaving}
+            className="flex items-center gap-2 rounded-lg"
+            style={{
+              padding: "10px 20px",
+              background: C.amber,
+              color: "#FFFFFF",
+              fontWeight: 700,
+              fontSize: 13.5,
+              border: "none",
+              cursor: isSaving ? "not-allowed" : "pointer",
+              opacity: isSaving ? 0.75 : 1,
+            }}
+          >
+            {isSaving ? <Loader2 size={15} className="animate-spin" /> : <Save size={15} />}
+            {isSaving
+              ? (pendingImageFile ? "Uploading & Saving..." : "Saving...")
+              : (draft.id ? "Update Trade" : "Save Trade")}
           </button>
         </div>
       </Card>
+      {previewOpen && activePreviewUrl && (
+        <ImagePreviewModal
+          url={activePreviewUrl}
+          title={`${assetName(draft)} • ${draft.direction}`}
+          subtitle={pendingImageFile ? pendingImageFile.name : draft.date}
+          onClose={() => setPreviewOpen(false)}
+        />
+      )}
     </div>
   );
 }
@@ -2136,14 +2520,229 @@ function AutoStat({ label, value, color }) {
   );
 }
 
+/* ============================== IMAGE MODAL ============================== */
+function ImagePreviewModal({ url, title, subtitle, loading = false, error = "", onClose }) {
+  const C = React.useContext(ColorContext);
+  const imgRef = useRef(null);
+  const [imgLoaded, setImgLoaded] = useState(false);
+  const [imgError, setImgError] = useState(false);
+
+  useEffect(() => {
+    setImgError(false);
+    if (url && imgRef.current && imgRef.current.complete && imgRef.current.naturalWidth > 0) {
+      setImgLoaded(true);
+    } else {
+      setImgLoaded(false);
+    }
+  }, [url]);
+
+  useEffect(() => {
+    const handleKeyDown = (e) => {
+      if (e.key === "Escape") {
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [onClose]);
+
+  const isDataUrl = typeof url === "string" && url.startsWith("data:");
+
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Trade Screenshot Preview"
+      onClick={onClose}
+      className="fixed inset-0 z-50 flex items-center justify-center p-4"
+      style={{ background: "rgba(5, 5, 8, 0.82)", backdropFilter: "blur(6px)" }}
+    >
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="flex flex-col rounded-2xl overflow-hidden shadow-2xl"
+        style={{
+          background: C.surface,
+          border: `1px solid ${C.border}`,
+          maxWidth: "92vw",
+          maxHeight: "90vh",
+          minWidth: 320,
+        }}
+      >
+        <div
+          className="flex items-center justify-between gap-4"
+          style={{
+            padding: "12px 16px",
+            borderBottom: `1px solid ${C.border}`,
+            background: C.surface2,
+          }}
+        >
+          <div className="flex items-center gap-2.5 min-w-0">
+            <ImageIcon size={16} style={{ color: C.amber, flexShrink: 0 }} />
+            <div className="min-w-0">
+              <div
+                style={{
+                  fontFamily: FONT.display,
+                  fontSize: 14,
+                  fontWeight: 700,
+                  color: C.text,
+                  whiteSpace: "nowrap",
+                  overflow: "hidden",
+                  textOverflow: "ellipsis",
+                }}
+              >
+                {title || "Trade Screenshot"}
+              </div>
+              {subtitle && (
+                <div style={{ fontSize: 11.5, fontFamily: FONT.mono, color: C.textDim }}>
+                  {subtitle}
+                </div>
+              )}
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2 flex-shrink-0">
+            {url && !loading && !error && (
+              isDataUrl ? (
+                <a
+                  href={url}
+                  download={`${(title || "trade-screenshot").replace(/[^a-zA-Z0-9_-]/g, "_")}.webp`}
+                  className="inline-flex items-center gap-1 rounded-lg"
+                  style={{
+                    padding: "5px 10px",
+                    fontSize: 12,
+                    color: C.textDim,
+                    border: `1px solid ${C.border}`,
+                    textDecoration: "none",
+                  }}
+                  title="Download screenshot"
+                >
+                  <Download size={12} /> Save
+                </a>
+              ) : (
+                <a
+                  href={url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 rounded-lg"
+                  style={{
+                    padding: "5px 10px",
+                    fontSize: 12,
+                    color: C.textDim,
+                    border: `1px solid ${C.border}`,
+                    textDecoration: "none",
+                  }}
+                  title="Open original image in new tab"
+                >
+                  <ExternalLink size={12} /> Open
+                </a>
+              )
+            )}
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Close image preview"
+              className="inline-flex items-center gap-1 rounded-lg"
+              style={{
+                padding: "5px 10px",
+                fontSize: 12,
+                fontWeight: 600,
+                background: C.surface,
+                border: `1px solid ${C.borderLite}`,
+                color: C.text,
+                cursor: "pointer",
+              }}
+            >
+              <X size={14} /> Close
+            </button>
+          </div>
+        </div>
+
+        <div
+          className="relative flex items-center justify-center p-3 overflow-auto"
+          style={{ background: "#070709", minHeight: 220 }}
+        >
+          {(loading || (url && !imgLoaded && !imgError && !error)) && (
+            <div className="flex items-center gap-2 py-12 px-8" style={{ color: C.textDim, fontSize: 13 }}>
+              <Loader2 size={16} className="animate-spin" /> Loading image...
+            </div>
+          )}
+          {(error || imgError) ? (
+            <div className="py-12 px-8 text-center" style={{ color: C.red, fontSize: 13 }}>
+              {error || "Could not load image preview."}
+            </div>
+          ) : url ? (
+            <img
+              ref={imgRef}
+              src={url}
+              alt={title || "Trade screenshot"}
+              onLoad={() => setImgLoaded(true)}
+              onError={() => setImgError(true)}
+              style={{
+                display: imgLoaded ? "block" : "none",
+                maxWidth: "88vw",
+                maxHeight: "76vh",
+                objectFit: "contain",
+                borderRadius: 8,
+              }}
+            />
+          ) : null}
+        </div>
+
+        <div
+          className="flex items-center justify-end"
+          style={{
+            padding: "8px 16px",
+            borderTop: `1px solid ${C.border}`,
+            background: C.surface2,
+            fontSize: 11,
+            color: C.textFaint,
+          }}
+        >
+          Press Esc to close
+        </div>
+      </div>
+    </div>
+  );
+}
+
 /* ============================== HISTORY ============================== */
-function HistoryPage({ trades, settings, onEdit, onDelete, lastDeleted, onUndo }) {
+function HistoryPage({ trades, settings, onEdit, onDelete, lastDeleted, onUndo, onLoadImage }) {
   const C = React.useContext(ColorContext);
   const inputStyle = getInputStyle(C);
   const [search, setSearch] = useState("");
   const [accountFilter, setAccountFilter] = useState("All");
   const [assetFilter, setAssetFilter] = useState("All");
   const [dirFilter, setDirFilter] = useState("All");
+  const [previewState, setPreviewState] = useState(null);
+  const activePreviewIdRef = useRef(null);
+
+  const openTradeImage = async (trade) => {
+    activePreviewIdRef.current = trade.id;
+    if (trade.screenshotUrl) {
+      setPreviewState({ trade, url: trade.screenshotUrl, loading: false, error: "" });
+      return;
+    }
+    setPreviewState({ trade, url: "", loading: true, error: "" });
+    try {
+      const url = await onLoadImage(trade);
+      if (activePreviewIdRef.current !== trade.id) return;
+      if (url) {
+        setPreviewState({ trade, url, loading: false, error: "" });
+      } else {
+        setPreviewState({ trade, url: "", loading: false, error: "Screenshot not found." });
+      }
+    } catch (e) {
+      console.error("Error loading trade screenshot:", e);
+      if (activePreviewIdRef.current === trade.id) {
+        setPreviewState({ trade, url: "", loading: false, error: "Failed to load screenshot." });
+      }
+    }
+  };
+
+  const closeTradeImage = () => {
+    activePreviewIdRef.current = null;
+    setPreviewState(null);
+  };
 
   const enriched = useMemo(() => enrich(trades, settings), [trades, settings]);
   const filtered = enriched.filter((t) => {
@@ -2200,7 +2799,7 @@ function HistoryPage({ trades, settings, onEdit, onDelete, lastDeleted, onUndo }
           <table style={{ width: "100%", borderCollapse: "collapse" }}>
             <thead>
               <tr style={{ borderBottom: `1px solid ${C.border}` }}>
-                {["Date", "Account", "Asset", "Dir", "Strategy", "TF", "Net P&L", "Rating", "Notes", ""].map((h) => (
+                {["Date", "Account", "Asset", "Dir", "Strategy", "TF", "Net P&L", "Rating", "Notes", "Image", ""].map((h) => (
                   <th key={h} style={{ textAlign: "left", padding: "10px 14px", fontSize: 11, color: C.textFaint, textTransform: "uppercase", letterSpacing: 0.4 }}>{h}</th>
                 ))}
               </tr>
@@ -2243,6 +2842,29 @@ function HistoryPage({ trades, settings, onEdit, onDelete, lastDeleted, onUndo }
                   </td>
                   <td style={{ padding: "10px 14px", fontSize: 12, color: C.textFaint, maxWidth: 180, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{t.notes}</td>
                   <td style={{ padding: "10px 14px" }}>
+                    {(t.hasScreenshot || t.screenshotUrl) ? (
+                      <button
+                        type="button"
+                        onClick={() => openTradeImage(t)}
+                        className="inline-flex items-center gap-1.5 rounded-lg transition-colors"
+                        style={{
+                          padding: "4px 10px",
+                          fontSize: 11.5,
+                          fontWeight: 600,
+                          background: C.amberDim,
+                          border: `1px solid ${C.amberBorder}`,
+                          color: C.amber,
+                          cursor: "pointer",
+                          whiteSpace: "nowrap",
+                        }}
+                      >
+                        <ImageIcon size={12} /> View Image
+                      </button>
+                    ) : (
+                      <span style={{ fontSize: 12, color: C.textFaint }}>—</span>
+                    )}
+                  </td>
+                  <td style={{ padding: "10px 14px" }}>
                     <div className="flex gap-2">
                       <button onClick={() => onEdit(t)} style={{ background: "transparent", border: "none", color: C.textDim, cursor: "pointer" }}><SettingsIcon size={14} /></button>
                       <button onClick={() => onDelete(t.id)} style={{ background: "transparent", border: "none", color: C.red, cursor: "pointer" }}><Trash2 size={14} /></button>
@@ -2251,12 +2873,22 @@ function HistoryPage({ trades, settings, onEdit, onDelete, lastDeleted, onUndo }
                 </tr>
               );})}
               {filtered.length === 0 && (
-                <tr><td colSpan={10} style={{ padding: 32, textAlign: "center", color: C.textFaint, fontSize: 13 }}>No trades match these filters.</td></tr>
+                <tr><td colSpan={11} style={{ padding: 32, textAlign: "center", color: C.textFaint, fontSize: 13 }}>No trades match these filters.</td></tr>
               )}
             </tbody>
           </table>
         </div>
       </Card>
+      {previewState && (
+        <ImagePreviewModal
+          url={previewState.url}
+          loading={previewState.loading}
+          error={previewState.error}
+          title={`${assetName(previewState.trade)} • ${previewState.trade.direction}`}
+          subtitle={`${previewState.trade.date} • ${fmt$(previewState.trade.pnl)}`}
+          onClose={closeTradeImage}
+        />
+      )}
     </div>
   );
 }
