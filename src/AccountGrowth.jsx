@@ -7,11 +7,11 @@ export default function AccountGrowth({ trades, settings }) {
   const C = React.useContext(ColorContext);
 
   const data = React.useMemo(() => {
-    const startingBalance = Number(settings.startingBalance) || 1000;
+    const startingBalance = settings.startingBalance !== undefined && settings.startingBalance !== "" ? Number(settings.startingBalance) : 1000;
     let currentEquity = startingBalance;
-    const curve = [{ label: "Start", growth: 0, equity: startingBalance }];
+    const curve = [{ label: "Start", growth: 0, equity: Number(startingBalance.toFixed(2)) }];
 
-    const sortedTrades = [...trades].sort((a, b) => a.date.localeCompare(b.date));
+    const sortedTrades = [...trades].sort((a, b) => (a.date + (a.entryTime || "")).localeCompare(b.date + (b.entryTime || "")));
 
     sortedTrades.forEach((t, idx) => {
       currentEquity += Number(t.pnl) || 0;
@@ -19,7 +19,7 @@ export default function AccountGrowth({ trades, settings }) {
       curve.push({
         label: `Tr-${idx + 1}`,
         growth: Number(growth.toFixed(2)),
-        equity: currentEquity,
+        equity: Number(currentEquity.toFixed(2)),
       });
     });
 
@@ -32,7 +32,7 @@ export default function AccountGrowth({ trades, settings }) {
       return (
         <div style={{ background: C.surface, border: `1px solid ${C.border}`, padding: "8px 12px", borderRadius: 8, fontSize: 11, fontFamily: FONT.body }}>
           <div style={{ fontWeight: 600, color: C.text, marginBottom: 2 }}>{d.label}</div>
-          <div style={{ color: C.textDim }}>Equity: ${d.equity.toLocaleString()}</div>
+          <div style={{ color: C.textDim }}>Equity: ${d.equity.toLocaleString(undefined, { maximumFractionDigits: 2 })}</div>
           <div style={{ color: d.growth >= 0 ? C.green : C.red, fontWeight: 500 }}>
             Growth: {d.growth >= 0 ? "+" : ""}{d.growth.toFixed(2)}%
           </div>

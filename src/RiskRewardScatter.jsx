@@ -59,7 +59,7 @@ export default function RiskRewardScatter({ trades, type = "risk" }) {
             tick={{ fill: C.textFaint, fontSize: 9, fontFamily: FONT.mono }} 
             axisLine={{ stroke: C.border }} 
             tickLine={false} 
-            tickFormatter={(v) => v >= 1000 ? `$${(v/1000).toFixed(0)}k` : `$${v}`}
+            tickFormatter={(v) => v >= 1000 ? `$${(v/1000).toFixed(0)}k` : `$${Number(v.toFixed(2))}`}
           />
           <YAxis 
             type="number" 

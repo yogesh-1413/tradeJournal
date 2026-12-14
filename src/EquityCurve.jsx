@@ -18,7 +18,7 @@ export default function EquityCurve({ stats }) {
           </defs>
           <CartesianGrid stroke={C.borderLite} vertical={false} />
           <XAxis dataKey="label" tick={{ fill: C.text, fontSize: 10, fontFamily: FONT.mono }} axisLine={{ stroke: C.borderLite }} tickLine={false} interval="preserveStartEnd" />
-          <YAxis tick={{ fill: C.text, fontSize: 10, fontFamily: FONT.mono }} axisLine={false} tickLine={false} width={55} tickFormatter={(v) => `$${v}`} />
+          <YAxis tick={{ fill: C.text, fontSize: 10, fontFamily: FONT.mono }} axisLine={false} tickLine={false} width={55} tickFormatter={(v) => `$${Number(v.toFixed(2))}`} />
           <Tooltip content={<ChartTooltip />} />
           <Area type="monotone" dataKey="equity" stroke={C.amber} strokeWidth={2} fill="url(#eq)" />
         </AreaChart>

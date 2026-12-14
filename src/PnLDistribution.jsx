@@ -48,6 +48,9 @@ export default function PnLDistribution({ trades }) {
     if (abs >= 1000) {
       return `${sign}$${(abs / 1000).toFixed(1).replace(/\.0$/, "")}k`;
     }
+    if (abs > 0 && abs < 10) {
+      return `${sign}$${Number(abs.toFixed(2))}`;
+    }
     return `${sign}$${Math.round(abs)}`;
   };
 

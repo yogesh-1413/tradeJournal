@@ -117,10 +117,28 @@ const DEFAULT_SETTINGS = {
   monthlyGoal: 1000,
   dailyMaxLoss: 300,
   riskPercent: 1,
+  defaultAccount: "Personal",
   accounts: [
-    { name: "Default Account", startingBalance: 10000 }
+    { name: "Personal", startingBalance: 10 }
   ]
 };
+
+function getDefaultAccountName(settings) {
+  const accs = settings?.accounts || [];
+  if (settings?.defaultAccount && accs.some((a) => a.name === settings.defaultAccount)) {
+    return settings.defaultAccount;
+  }
+  const personal = accs.find((a) => a.name.toLowerCase() === "personal");
+  if (personal) return personal.name;
+  return accs.length ? accs[0].name : "Personal";
+}
+
+function resolveTradeAccount(t, settings) {
+  if (t?.account && String(t.account).trim() !== "") {
+    return t.account;
+  }
+  return getDefaultAccountName(settings);
+}
 
 const emptyDraft = (settings) => ({
   id: null,
@@ -145,7 +163,7 @@ const emptyDraft = (settings) => ({
   entryFee: "",
   exitFee: "",
   isBreakeven: false,
-  account: settings.accounts && settings.accounts.length ? settings.accounts[0].name : "Default Account",
+  account: getDefaultAccountName(settings),
 });
 
 /* ============================== CALC ENGINE ============================== */
@@ -378,7 +396,7 @@ function computeStats(rawTrades, settings) {
     equity += t.pnl;
     peak = Math.max(peak, equity);
     maxDD = Math.max(maxDD, peak - equity);
-    curve.push({ label: `#${i + 1}`, equity: Math.round(equity), date: t.date });
+    curve.push({ label: `#${i + 1}`, equity: Number(equity.toFixed(2)), date: t.date });
   });
   const recoveryFactor = (maxDD > 0 && netProfit > 0) ? netProfit / maxDD : netProfit > 0 ? Infinity : 0;
 
@@ -461,7 +479,7 @@ function generateInsights(s) {
   if (s.total < 3) return out;
   if (s.bySession.length) {
     const best = [...s.bySession].sort((a, b) => b.net - a.net)[0];
-    if (best.net > 0) out.push({ icon: Zap, text: `You perform best during the ${best.key} session, netting $${best.net.toFixed(0)} across ${best.count} trades.` });
+    if (best.net > 0) out.push({ icon: Zap, text: `You perform best during the ${best.key} session, netting ${fmt$(best.net)} across ${best.count} trades.` });
   }
   if (s.longWinRate && s.shortWinRate) {
     if (Math.abs(s.longWinRate - s.shortWinRate) > 8) {
@@ -470,16 +488,16 @@ function generateInsights(s) {
     }
   }
   if (s.bestAsset && s.bestAsset.count >= 3) {
-    out.push({ icon: Target, text: `${s.bestAsset.key} is your strongest asset — ${s.bestAsset.winRate.toFixed(0)}% win rate, $${s.bestAsset.net.toFixed(0)} net.` });
+    out.push({ icon: Target, text: `${s.bestAsset.key} is your strongest asset — ${s.bestAsset.winRate.toFixed(0)}% win rate, ${fmt$(s.bestAsset.net)} net.` });
   }
   if (s.bestStrategy) {
-    out.push({ icon: Award, text: `${s.bestStrategy.key} is your most profitable strategy, contributing $${s.bestStrategy.net.toFixed(0)} in net P&L.` });
+    out.push({ icon: Award, text: `${s.bestStrategy.key} is your most profitable strategy, contributing ${fmt$(s.bestStrategy.net)} in net P&L.` });
   }
   if (s.worstDay && s.worstDay.net < 0) {
     out.push({ icon: ShieldAlert, text: `Most losses cluster on ${s.worstDay.key}s — consider trading lighter size that day.` });
   }
   if (s.avgLoss > s.avgWin && s.avgWin > 0) {
-    out.push({ icon: TrendingDown, text: `Your average losing trade ($${s.avgLoss.toFixed(0)}) is larger than your average win ($${s.avgWin.toFixed(0)}) — tighten stop-loss discipline.` });
+    out.push({ icon: TrendingDown, text: `Your average losing trade (${fmt$(s.avgLoss)}) is larger than your average win (${fmt$(s.avgWin)}) — tighten stop-loss discipline.` });
   }
   if (s.byTimeframe.length) {
     const best = [...s.byTimeframe].sort((a, b) => b.winRate - a.winRate)[0];
@@ -501,7 +519,14 @@ export const Card = ({ children, style, className = "" }) => {
   );
 };
 
-const fmt$ = (n) => (n < 0 ? "-$" : "$") + Math.abs(n).toLocaleString(undefined, { maximumFractionDigits: 0 });
+const fmt$ = (n) => {
+  const num = Number(n) || 0;
+  const abs = Math.abs(num);
+  const maxDec = abs < 1000 ? 2 : 0;
+  const rounded = Number(abs.toFixed(maxDec));
+  const sign = num < 0 && rounded > 0 ? "-$" : "$";
+  return sign + rounded.toLocaleString(undefined, { maximumFractionDigits: maxDec });
+};
 const fmtPct = (n) => `${n >= 0 ? "" : ""}${n.toFixed(1)}%`;
 
 function KpiCard({ label, value, sub, icon: Icon, tone }) {
@@ -694,7 +719,22 @@ export default function TradingJournal() {
     const settingsDoc = doc(db, "users", user.uid, "settings", "default");
     const unsubSettings = onSnapshot(settingsDoc, (snapshot) => {
       if (snapshot.exists()) {
-        setSettings(snapshot.data());
+        const data = snapshot.data();
+        let accs = Array.isArray(data.accounts) ? [...data.accounts] : [];
+        if (accs.length === 0) {
+          accs = DEFAULT_SETTINGS.accounts;
+        } else if (data.defaultAccount === undefined && !accs.some((a) => a.name.toLowerCase() === "personal")) {
+          // Ensure Personal account exists and is default on first migration
+          accs = [{ name: "Personal", startingBalance: 10 }, ...accs];
+        }
+        const nextSettings = {
+          ...DEFAULT_SETTINGS,
+          ...data,
+          accounts: accs,
+          defaultAccount: data.defaultAccount || (accs.find((a) => a.name.toLowerCase() === "personal")?.name || accs[0].name),
+        };
+        setSettings(nextSettings);
+        setDraft((prev) => (!prev.id && !prev.entryPrice && !prev.exitPrice && !prev.size) ? { ...prev, account: getDefaultAccountName(nextSettings) } : prev);
       } else {
         setSettings(DEFAULT_SETTINGS);
       }
@@ -723,6 +763,7 @@ export default function TradingJournal() {
     if (!user) return;
     try {
       await setDoc(doc(db, "users", user.uid, "settings", "default"), next);
+      showToast("Settings saved");
     } catch (e) {
       console.error("Error saving settings:", e);
       showToast("Error saving settings");
@@ -736,7 +777,7 @@ export default function TradingJournal() {
     }
     if (!user) return;
     const activeAccounts = settings.accounts || [];
-    const defaultAccountName = activeAccounts.length ? activeAccounts[0].name : "Default Account";
+    const defaultAccountName = getDefaultAccountName(settings);
     const record = { 
       ...draft, 
       entryFeePercent: settings.defaultEntryFeePercent !== undefined ? settings.defaultEntryFeePercent : 0.03,
@@ -803,21 +844,16 @@ export default function TradingJournal() {
 
   // 1. Filter trades by selected account first
   const filteredByAccount = useMemo(() => {
-    const activeAccounts = settings.accounts || [];
-    const defaultAccountName = activeAccounts.length ? activeAccounts[0].name : "Default Account";
     if (selectedAccount === "All") return trades;
-    return trades.filter(t => {
-      const acc = t.account && activeAccounts.some(a => a.name === t.account) ? t.account : defaultAccountName;
-      return acc === selectedAccount;
-    });
-  }, [trades, selectedAccount, settings.accounts]);
+    return trades.filter((t) => resolveTradeAccount(t, settings) === selectedAccount);
+  }, [trades, selectedAccount, settings]);
 
   // 2. Resolve settings per account (overriding startingBalance)
   const resolvedSettings = useMemo(() => {
     if (selectedAccount === "All") return settings;
     const accConfig = settings.accounts?.find(a => a.name === selectedAccount);
     if (accConfig) {
-      return { ...settings, startingBalance: Number(accConfig.startingBalance) || 0 };
+      return { ...settings, startingBalance: accConfig.startingBalance !== undefined && accConfig.startingBalance !== "" ? Number(accConfig.startingBalance) : 0 };
     }
     return settings;
   }, [settings, selectedAccount]);
@@ -848,10 +884,10 @@ export default function TradingJournal() {
   const insights = useMemo(() => generateInsights(stats), [stats]);
 
   const exportCSV = () => {
-    const header = ["Date","Entry","Exit","Asset","Direction","Strategy","Timeframe","Entry Price","Exit Price","Size","Leverage","Net PnL","PnL %","Rating","Mistakes","Notes"];
+    const header = ["Account","Date","Entry","Exit","Asset","Direction","Strategy","Timeframe","Entry Price","Exit Price","Size","Leverage","Net PnL","PnL %","Rating","Mistakes","Notes"];
     const rows = trades.map((t) => {
       const { net, pnlPercent } = calcPnL(t, settings);
-      return [t.date, t.entryTime, t.exitTime, assetName(t), t.direction, strategyName(t), t.timeframe, t.entryPrice, t.exitPrice, t.size, t.leverage, net.toFixed(2), pnlPercent.toFixed(2), t.rating, (t.mistakes || []).join("|"), (t.notes || "").replace(/,/g, ";")].join(",");
+      return [resolveTradeAccount(t, settings), t.date, t.entryTime, t.exitTime, assetName(t), t.direction, strategyName(t), t.timeframe, t.entryPrice, t.exitPrice, t.size, t.leverage, net.toFixed(2), pnlPercent.toFixed(2), t.rating, (t.mistakes || []).join("|"), (t.notes || "").replace(/,/g, ";")].join(",");
     });
     const csv = [header.join(","), ...rows].join("\n");
     const blob = new Blob([csv], { type: "text/csv" });
@@ -1058,8 +1094,10 @@ export default function TradingJournal() {
           </div>
 
           <div className="mt-auto pt-4" style={{ borderTop: `1px solid ${C.border}` }}>
-            <div style={{ fontFamily: FONT.mono, fontSize: 13, color: C.textFaint, padding: "4px 12px" }}>EQUITY</div>
-            <div style={{ fontFamily: FONT.mono, fontSize: 18, fontWeight: 700, color: allTimeStats.currentEquity >= settings.startingBalance ? C.green : C.red, padding: "0 12px" }}>
+            <div style={{ fontFamily: FONT.mono, fontSize: 13, color: C.textFaint, padding: "4px 12px" }}>
+              EQUITY {selectedAccount !== "All" ? <span style={{ fontSize: 10, color: C.textDim }}>({selectedAccount})</span> : ""}
+            </div>
+            <div style={{ fontFamily: FONT.mono, fontSize: 18, fontWeight: 700, color: allTimeStats.currentEquity >= resolvedSettings.startingBalance ? C.green : C.red, padding: "0 12px" }}>
               {fmt$(allTimeStats.currentEquity)}
             </div>
             <button onClick={exportCSV} className="flex items-center gap-2 mt-4 w-full rounded-lg" style={{ padding: "8px 12px", background: "transparent", border: `1px solid ${C.border}`, color: C.textDim, fontSize: 12.5, cursor: "pointer" }}>
@@ -1104,7 +1142,7 @@ export default function TradingJournal() {
               insights={insights} 
               timeFilter={timeFilter} 
               setTimeFilter={setTimeFilter} 
-              settings={settings} 
+              settings={resolvedSettings} 
               customStart={customStart}
               setCustomStart={setCustomStart}
               customEnd={customEnd}
@@ -1430,7 +1468,7 @@ function EntryPage({ draft, setDraft, onSave, onDuplicate, onReset, settings }) 
           <Field label="Account">
             <select 
               style={inputStyle} 
-              value={draft.account && (settings.accounts || []).some(a => a.name === draft.account) ? draft.account : (settings.accounts?.[0]?.name || "Default Account")} 
+              value={draft.account && (settings.accounts || []).some(a => a.name === draft.account) ? draft.account : getDefaultAccountName(settings)} 
               onChange={set("account")}
             >
               {(settings.accounts || []).map((acc) => (
@@ -1738,17 +1776,28 @@ function HistoryPage({ trades, settings, onEdit, onDelete, lastDeleted, onUndo }
   const C = React.useContext(ColorContext);
   const inputStyle = getInputStyle(C);
   const [search, setSearch] = useState("");
+  const [accountFilter, setAccountFilter] = useState("All");
   const [assetFilter, setAssetFilter] = useState("All");
   const [dirFilter, setDirFilter] = useState("All");
 
   const enriched = useMemo(() => enrich(trades, settings), [trades, settings]);
   const filtered = enriched.filter((t) => {
+    const accName = resolveTradeAccount(t, settings);
+    if (accountFilter !== "All" && accName !== accountFilter) return false;
     if (assetFilter !== "All" && assetName(t) !== assetFilter) return false;
     if (dirFilter !== "All" && t.direction !== dirFilter) return false;
-    if (search && !(assetName(t).toLowerCase().includes(search.toLowerCase()) || (t.notes || "").toLowerCase().includes(search.toLowerCase()))) return false;
+    if (search && !(
+      assetName(t).toLowerCase().includes(search.toLowerCase()) ||
+      accName.toLowerCase().includes(search.toLowerCase()) ||
+      (t.notes || "").toLowerCase().includes(search.toLowerCase())
+    )) return false;
     return true;
   }).sort((a, b) => (b.date + b.entryTime).localeCompare(a.date + a.entryTime));
 
+  const accountOptions = ["All", ...Array.from(new Set([
+    ...(settings.accounts || []).map((a) => a.name),
+    ...enriched.map((t) => resolveTradeAccount(t, settings)),
+  ]))];
   const assetOptions = ["All", ...Array.from(new Set(enriched.map(assetName)))];
 
   return (
@@ -1768,8 +1817,11 @@ function HistoryPage({ trades, settings, onEdit, onDelete, lastDeleted, onUndo }
       <div className="flex gap-2 mb-4 flex-wrap">
         <div className="flex items-center gap-2 rounded-lg" style={{ padding: "0 10px", background: C.surface2, border: `1px solid ${C.border}` }}>
           <Search size={14} style={{ color: C.textFaint }} />
-          <input placeholder="Search asset or notes..." value={search} onChange={(e) => setSearch(e.target.value)} style={{ background: "transparent", border: "none", padding: "8px 4px", color: C.text, fontSize: 13, width: 200 }} />
+          <input placeholder="Search asset, account or notes..." value={search} onChange={(e) => setSearch(e.target.value)} style={{ background: "transparent", border: "none", padding: "8px 4px", color: C.text, fontSize: 13, width: 220 }} />
         </div>
+        <select value={accountFilter} onChange={(e) => setAccountFilter(e.target.value)} style={{ ...inputStyle, width: 190 }}>
+          {accountOptions.map((acc) => <option key={acc} value={acc}>{acc === "All" ? "All Accounts" : acc}</option>)}
+        </select>
         <select value={assetFilter} onChange={(e) => setAssetFilter(e.target.value)} style={{ ...inputStyle, width: 140 }}>
           {assetOptions.map((a) => <option key={a} value={a}>{a}</option>)}
         </select>
@@ -1783,22 +1835,39 @@ function HistoryPage({ trades, settings, onEdit, onDelete, lastDeleted, onUndo }
           <table style={{ width: "100%", borderCollapse: "collapse" }}>
             <thead>
               <tr style={{ borderBottom: `1px solid ${C.border}` }}>
-                {["Date", "Asset", "Dir", "Strategy", "TF", "Net P&L", "Rating", "Notes", ""].map((h) => (
+                {["Date", "Account", "Asset", "Dir", "Strategy", "TF", "Net P&L", "Rating", "Notes", ""].map((h) => (
                   <th key={h} style={{ textAlign: "left", padding: "10px 14px", fontSize: 11, color: C.textFaint, textTransform: "uppercase", letterSpacing: 0.4 }}>{h}</th>
                 ))}
               </tr>
             </thead>
             <tbody>
-              {filtered.map((t) => (
+              {filtered.map((t) => {
+                const accName = resolveTradeAccount(t, settings);
+                const isPersonal = accName.toLowerCase().includes("personal");
+                return (
                 <tr key={t.id} style={{ borderBottom: `1px solid ${C.border}` }}>
-                  <td style={{ padding: "10px 14px", fontSize: 12.5, fontFamily: FONT.mono, color: C.textDim }}>{t.date}</td>
+                  <td style={{ padding: "10px 14px", fontSize: 12.5, fontFamily: FONT.mono, color: C.textDim, whiteSpace: "nowrap" }}>{t.date}</td>
+                  <td style={{ padding: "10px 14px" }}>
+                    <span style={{
+                      fontSize: 11,
+                      padding: "2px 9px",
+                      borderRadius: 20,
+                      whiteSpace: "nowrap",
+                      fontWeight: 500,
+                      background: isPersonal ? "rgba(59, 130, 246, 0.12)" : C.surface2,
+                      border: `1px solid ${isPersonal ? "rgba(59, 130, 246, 0.30)" : C.borderLite}`,
+                      color: isPersonal ? "#3B82F6" : C.text,
+                    }}>
+                      {accName}
+                    </span>
+                  </td>
                   <td style={{ padding: "10px 14px", fontSize: 13, fontWeight: 600 }}>{assetName(t)}</td>
                   <td style={{ padding: "10px 14px" }}>
                     <span style={{ fontSize: 11, padding: "2px 8px", borderRadius: 20, background: t.direction === "Long" ? C.greenDim : C.redDim, color: t.direction === "Long" ? C.green : C.red }}>{t.direction}</span>
                   </td>
                   <td style={{ padding: "10px 14px", fontSize: 12.5, color: C.textDim }}>{strategyName(t)}</td>
                   <td style={{ padding: "10px 14px", fontSize: 12.5, color: C.textDim, fontFamily: FONT.mono }}>{t.timeframe}</td>
-                  <td style={{ padding: "10px 14px", fontSize: 13, fontFamily: FONT.mono, fontWeight: 700, color: t.pnl >= 0 ? C.green : C.red }}>
+                  <td style={{ padding: "10px 14px", fontSize: 13, fontFamily: FONT.mono, fontWeight: 700, color: t.pnl >= 0 ? C.green : C.red, whiteSpace: "nowrap" }}>
                     {fmt$(t.pnl)}
                     {t.partials && t.partials.length > 0 && (
                       <span style={{ fontSize: 9, marginLeft: 6, padding: "1px 4px", borderRadius: 4, background: C.surface2, border: `1px solid ${C.border}`, color: C.textDim, fontWeight: 600 }}>Scaled</span>
@@ -1815,9 +1884,9 @@ function HistoryPage({ trades, settings, onEdit, onDelete, lastDeleted, onUndo }
                     </div>
                   </td>
                 </tr>
-              ))}
+              );})}
               {filtered.length === 0 && (
-                <tr><td colSpan={9} style={{ padding: 32, textAlign: "center", color: C.textFaint, fontSize: 13 }}>No trades match these filters.</td></tr>
+                <tr><td colSpan={10} style={{ padding: 32, textAlign: "center", color: C.textFaint, fontSize: 13 }}>No trades match these filters.</td></tr>
               )}
             </tbody>
           </table>
@@ -1832,18 +1901,31 @@ function SettingsPage({ settings, onSave }) {
   const C = React.useContext(ColorContext);
   const inputStyle = getInputStyle(C);
   const [local, setLocal] = useState(settings);
+  useEffect(() => { setLocal(settings); }, [settings]);
   const set = (k) => (e) => setLocal({ ...local, [k]: e.target.value });
-  const save = () => onSave({
-    ...local,
-    defaultLeverage: Number(local.defaultLeverage) || 1,
-    defaultEntryFeePercent: Number(local.defaultEntryFeePercent) || 0,
-    defaultExitFeePercent: Number(local.defaultExitFeePercent) || 0,
-    startingBalance: Number(local.startingBalance) || 0,
-    monthlyGoal: Number(local.monthlyGoal) || 0,
-    dailyMaxLoss: Number(local.dailyMaxLoss) || 0,
-    riskPercent: Number(local.riskPercent) || 0,
-    accounts: local.accounts || []
-  });
+  const save = () => {
+    const cleanAccounts = (local.accounts || []).map((a, idx) => ({
+      name: (a.name || "").trim() || `Account ${idx + 1}`,
+      startingBalance: Number(a.startingBalance) || 0,
+    }));
+    const defaultAcc = cleanAccounts.some((a) => a.name === local.defaultAccount)
+      ? local.defaultAccount
+      : (cleanAccounts[0]?.name || "Personal");
+    onSave({
+      ...local,
+      defaultLeverage: Number(local.defaultLeverage) || 1,
+      defaultEntryFeePercent: Number(local.defaultEntryFeePercent) || 0,
+      defaultExitFeePercent: Number(local.defaultExitFeePercent) || 0,
+      startingBalance: Number(local.startingBalance) || 0,
+      monthlyGoal: Number(local.monthlyGoal) || 0,
+      dailyMaxLoss: Number(local.dailyMaxLoss) || 0,
+      riskPercent: Number(local.riskPercent) || 0,
+      defaultAccount: defaultAcc,
+      accounts: cleanAccounts,
+    });
+  };
+
+  const activeDefaultAccount = getDefaultAccountName(local);
 
   return (
     <div className="min-w-3xl overflow-hidden pb-10">
@@ -1877,7 +1959,9 @@ function SettingsPage({ settings, onSave }) {
         </p>
 
         <div className="flex flex-col gap-3.5 mb-5">
-          {(local.accounts || []).map((acc, idx) => (
+          {(local.accounts || []).map((acc, idx) => {
+            const isDefault = activeDefaultAccount === acc.name;
+            return (
             <div key={idx} className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3">
               <div className="flex-grow">
                 <label style={{ display: "block", fontSize: 11, color: C.textFaint, marginBottom: 4, textTransform: "uppercase" }}>Account Name</label>
@@ -1886,32 +1970,60 @@ function SettingsPage({ settings, onSave }) {
                   style={inputStyle} 
                   value={acc.name} 
                   onChange={(e) => {
+                    const nextName = e.target.value;
                     const nextAccs = [...(local.accounts || [])];
-                    nextAccs[idx] = { ...acc, name: e.target.value };
-                    setLocal({ ...local, accounts: nextAccs });
+                    const wasDefault = activeDefaultAccount === acc.name;
+                    nextAccs[idx] = { ...acc, name: nextName };
+                    setLocal({
+                      ...local,
+                      accounts: nextAccs,
+                      defaultAccount: wasDefault ? nextName : local.defaultAccount,
+                    });
                   }} 
-                  placeholder="e.g. 100k Challenge" 
+                  placeholder="e.g. Personal or 100k Challenge" 
                 />
               </div>
-              <div style={{ width: 220 }}>
+              <div style={{ width: 190 }}>
                 <label style={{ display: "block", fontSize: 11, color: C.textFaint, marginBottom: 4, textTransform: "uppercase" }}>Starting Balance ($)</label>
                 <input 
                   type="number" 
+                  step="any"
                   style={inputStyle} 
                   value={acc.startingBalance} 
                   onChange={(e) => {
+                    const raw = e.target.value;
                     const nextAccs = [...(local.accounts || [])];
-                    nextAccs[idx] = { ...acc, startingBalance: Number(e.target.value) || 0 };
+                    nextAccs[idx] = { ...acc, startingBalance: raw === "" ? "" : Number(raw) };
                     setLocal({ ...local, accounts: nextAccs });
                   }} 
-                  placeholder="10000" 
+                  placeholder="10" 
                 />
               </div>
+              <button
+                type="button"
+                onClick={() => setLocal({ ...local, defaultAccount: acc.name })}
+                className="self-end rounded-lg flex items-center justify-center"
+                style={{
+                  background: isDefault ? C.amberDim : C.surface2,
+                  border: `1px solid ${isDefault ? C.amberBorder : C.border}`,
+                  color: isDefault ? "#3B82F6" : C.textDim,
+                  cursor: isDefault ? "default" : "pointer",
+                  height: 38,
+                  padding: "0 12px",
+                  fontSize: 12,
+                  fontWeight: isDefault ? 600 : 500,
+                  whiteSpace: "nowrap"
+                }}
+                title={isDefault ? "Default account for new trades" : "Set as default account"}
+              >
+                {isDefault ? "Default" : "Set Default"}
+              </button>
               <button 
                 type="button"
                 onClick={() => {
                   const nextAccs = (local.accounts || []).filter((_, i) => i !== idx);
-                  setLocal({ ...local, accounts: nextAccs });
+                  const nextDefault = activeDefaultAccount === acc.name ? (nextAccs[0]?.name || "Personal") : local.defaultAccount;
+                  setLocal({ ...local, accounts: nextAccs, defaultAccount: nextDefault });
                 }}
                 className="self-end p-2.5 rounded-lg hover:text-red-500 flex items-center justify-center"
                 style={{ 
@@ -1928,7 +2040,7 @@ function SettingsPage({ settings, onSave }) {
                 <Trash2 size={15} />
               </button>
             </div>
-          ))}
+          );})}
         </div>
 
         <button 

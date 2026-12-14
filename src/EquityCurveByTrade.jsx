@@ -7,18 +7,18 @@ export default function EquityCurveByTrade({ trades, settings }) {
   const C = React.useContext(ColorContext);
 
   const data = React.useMemo(() => {
-    const startingBalance = Number(settings.startingBalance) || 1000;
+    const startingBalance = settings.startingBalance !== undefined && settings.startingBalance !== "" ? Number(settings.startingBalance) : 1000;
     let currentEquity = startingBalance;
-    const curve = [{ tradeIndex: 0, label: "Start", equity: startingBalance }];
+    const curve = [{ tradeIndex: 0, label: "Start", equity: Number(startingBalance.toFixed(2)) }];
 
-    const sortedTrades = [...trades].sort((a, b) => a.date.localeCompare(b.date));
+    const sortedTrades = [...trades].sort((a, b) => (a.date + (a.entryTime || "")).localeCompare(b.date + (b.entryTime || "")));
 
     sortedTrades.forEach((t, idx) => {
       currentEquity += Number(t.pnl) || 0;
       curve.push({
         tradeIndex: idx + 1,
         label: `Trade #${idx + 1}`,
-        equity: currentEquity,
+        equity: Number(currentEquity.toFixed(2)),
         date: t.date,
         asset: t.asset
       });
@@ -34,7 +34,7 @@ export default function EquityCurveByTrade({ trades, settings }) {
         <div style={{ background: C.surface, border: `1px solid ${C.border}`, padding: "8px 12px", borderRadius: 8, fontSize: 11, fontFamily: FONT.body }}>
           <div style={{ fontWeight: 600, color: C.text, marginBottom: 2 }}>{d.label} {d.date ? `(${d.date})` : ""}</div>
           {d.asset && <div style={{ color: C.textDim, marginBottom: 2 }}>Asset: {d.asset}</div>}
-          <div style={{ color: C.amber, fontWeight: 500 }}>Equity: ${d.equity.toLocaleString()}</div>
+          <div style={{ color: C.amber, fontWeight: 500 }}>Equity: ${d.equity.toLocaleString(undefined, { maximumFractionDigits: 2 })}</div>
         </div>
       );
     }
@@ -54,7 +54,7 @@ export default function EquityCurveByTrade({ trades, settings }) {
           </defs>
           <CartesianGrid stroke={C.borderLite} vertical={false} />
           <XAxis dataKey="tradeIndex" tick={{ fill: C.text, fontSize: 9, fontFamily: FONT.mono }} axisLine={{ stroke: C.borderLite }} tickLine={false} />
-          <YAxis tick={{ fill: C.text, fontSize: 10, fontFamily: FONT.mono }} axisLine={false} tickLine={false} width={45} tickFormatter={(v) => `$${v}`} />
+          <YAxis tick={{ fill: C.text, fontSize: 10, fontFamily: FONT.mono }} axisLine={false} tickLine={false} width={50} tickFormatter={(v) => `$${Number(v.toFixed(2))}`} />
           <Tooltip content={<CustomChartTooltip />} />
           <Area type="monotone" dataKey="equity" stroke={C.amber} strokeWidth={2} fill="url(#eqTrade)" />
         </AreaChart>
