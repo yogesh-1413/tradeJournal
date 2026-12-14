@@ -120,7 +120,8 @@ const DEFAULT_SETTINGS = {
   defaultAccount: "Personal",
   accounts: [
     { name: "Personal", startingBalance: 10 }
-  ]
+  ],
+  transfers: []
 };
 
 function getDefaultAccountName(settings) {
@@ -368,6 +369,115 @@ function groupSum(list, keyFn) {
   return Object.values(map).map((v) => ({ ...v, winRate: v.count ? (v.wins / v.count) * 100 : 0 }));
 }
 
+export function buildEquityTimeline(trades, transfers = [], startingBalance = 0) {
+  const startBal = Number(startingBalance) || 0;
+  const events = [
+    ...(trades || []).map((t, idx) => ({
+      kind: "trade",
+      sortKey: `${t.date || ""}T${t.entryTime || "00:00"}_1_${String(idx).padStart(6, "0")}`,
+      trade: t,
+    })),
+    ...(transfers || []).map((tr, idx) => ({
+      kind: "transfer",
+      sortKey: `${tr.date || ""}T${tr.time || "00:00"}_0_${String(idx).padStart(6, "0")}`,
+      transfer: tr,
+    })),
+  ].sort((a, b) => a.sortKey.localeCompare(b.sortKey));
+
+  let equity = startBal;
+  let peak = equity;
+  let maxDD = 0;
+  let twrFactor = 1;
+  let cumulativePnL = 0;
+  let totalDeposits = 0;
+  let totalWithdrawals = 0;
+  let tradeIdx = 0;
+
+  const timeline = [{
+    label: "Start",
+    tradeIndex: 0,
+    equity: Number(equity.toFixed(2)),
+    drawdown: 0,
+    growth: 0,
+    date: "start",
+    isStart: true,
+  }];
+
+  events.forEach((ev) => {
+    if (ev.kind === "transfer") {
+      const tr = ev.transfer;
+      const amt = Math.abs(Number(tr.amount) || 0);
+      if (amt <= 0) return;
+      const isWdr = tr.type === "withdrawal";
+      const delta = isWdr ? -amt : amt;
+      if (isWdr) {
+        totalWithdrawals += amt;
+        equity += delta;
+        // Withdrawing funds should not create artificial trading drawdown
+        peak = Math.max(equity, peak + delta);
+      } else {
+        totalDeposits += amt;
+        equity += delta;
+        // Depositing funds preserves existing dollar drawdown from peak
+        peak += delta;
+      }
+      const dd = peak > 0 ? ((equity - peak) / peak) * 100 : 0;
+      const growth = (twrFactor - 1) * 100;
+      timeline.push({
+        label: isWdr ? "-Wdr" : "+Dep",
+        isTransfer: true,
+        transferType: tr.type,
+        transferAmount: amt,
+        transferDelta: delta,
+        transferNote: tr.note || "",
+        equity: Number(equity.toFixed(2)),
+        drawdown: Number(dd.toFixed(2)),
+        growth: Number(growth.toFixed(2)),
+        date: tr.date || "",
+      });
+    } else {
+      const t = ev.trade;
+      tradeIdx += 1;
+      const pnl = Number(t.pnl) || 0;
+      const preEquity = equity;
+      equity += pnl;
+      cumulativePnL += pnl;
+      peak = Math.max(peak, equity);
+      maxDD = Math.max(maxDD, peak - equity);
+
+      if (preEquity > 0) {
+        twrFactor *= Math.max(0, 1 + pnl / preEquity);
+      }
+      const dd = peak > 0 ? ((equity - peak) / peak) * 100 : 0;
+      const growth = preEquity > 0
+        ? (twrFactor - 1) * 100
+        : (cumulativePnL / Math.max(1, startBal + totalDeposits)) * 100;
+
+      timeline.push({
+        label: `#${tradeIdx}`,
+        tradeIndex: tradeIdx,
+        isTrade: true,
+        equity: Number(equity.toFixed(2)),
+        drawdown: Number(dd.toFixed(2)),
+        growth: Number(growth.toFixed(2)),
+        date: t.date,
+        asset: t.asset,
+        pnl,
+      });
+    }
+  });
+
+  return {
+    timeline,
+    tradeTimeline: timeline.filter((p) => p.isStart || p.isTrade),
+    currentEquity: Number(equity.toFixed(2)),
+    maxDD,
+    totalDeposits,
+    totalWithdrawals,
+    netTransfers: totalDeposits - totalWithdrawals,
+  };
+}
+
 function computeStats(rawTrades, settings) {
   const trades = enrich(rawTrades, settings);
   const total = trades.length;
@@ -387,17 +497,15 @@ function computeStats(rawTrades, settings) {
   const avgDuration = total ? trades.reduce((s, t) => s + t.durationMin, 0) / total : 0;
   const avgPositionSize = total ? trades.reduce((s, t) => s + ((Number(t.size) || 0) * (Number(t.entryPrice) || 0)), 0) / total : 0;
 
-  // equity curve + drawdown
-  let equity = settings.startingBalance || 0;
-  let peak = equity;
-  let maxDD = 0;
-  const curve = [{ label: "Start", equity, date: "start" }];
-  trades.forEach((t, i) => {
-    equity += t.pnl;
-    peak = Math.max(peak, equity);
-    maxDD = Math.max(maxDD, peak - equity);
-    curve.push({ label: `#${i + 1}`, equity: Number(equity.toFixed(2)), date: t.date });
-  });
+  // equity curve + cashflow-adjusted drawdown
+  const {
+    timeline: curve,
+    currentEquity: equity,
+    maxDD,
+    totalDeposits,
+    totalWithdrawals,
+    netTransfers,
+  } = buildEquityTimeline(trades, settings.activeTransfers || [], settings.startingBalance || 0);
   const recoveryFactor = (maxDD > 0 && netProfit > 0) ? netProfit / maxDD : netProfit > 0 ? Infinity : 0;
 
   // streaks
@@ -470,7 +578,8 @@ function computeStats(rawTrades, settings) {
     recoveryFactor, curStreak, curType, maxWinStreak, maxLossStreak, byAsset, byStrategy, byWeekday,
     byHour, byTimeframe, bySession, longWinRate, shortWinRate, mostTraded, bestAsset, worstAsset,
     bestStrategy, worstStrategy, bestDay, worstDay, dailyMap, monthlyMap, disciplineScore, riskScore,
-    performanceScore, currentEquity: equity, avgRR, sharpe, sortedMistakes
+    performanceScore, currentEquity: equity, avgRR, sharpe, sortedMistakes,
+    totalDeposits, totalWithdrawals, netTransfers
   };
 }
 
@@ -569,9 +678,18 @@ export function SectionTitle({ children, icon: Icon }) {
 export function ChartTooltip({ active, payload, label }) {
   const C = React.useContext(ColorContext);
   if (!active || !payload || !payload.length) return null;
+  const point = payload[0]?.payload;
   return (
     <div style={{ background: C.surface2, border: `1px solid ${C.border}`, borderRadius: 10, padding: "8px 12px" }}>
-      <div style={{ fontFamily: FONT.mono, fontSize: 11, color: C.textDim, marginBottom: 2 }}>{label}</div>
+      <div style={{ fontFamily: FONT.mono, fontSize: 11, color: C.textDim, marginBottom: 2 }}>
+        {label}{point?.date && point.date !== "start" ? ` (${point.date})` : ""}
+      </div>
+      {point?.isTransfer && (
+        <div style={{ fontFamily: FONT.mono, fontSize: 12, color: point.transferType === "withdrawal" ? C.red : "#3B82F6", fontWeight: 600, marginBottom: 2 }}>
+          {point.transferType === "withdrawal" ? "Withdrawal" : "Deposit"}: {point.transferType === "withdrawal" ? "-" : "+"}{fmt$(point.transferAmount)}
+          {point.transferNote ? ` (${point.transferNote})` : ""}
+        </div>
+      )}
       {payload.map((p, i) => {
         let displayVal = p.value;
         const key = p.dataKey || "";
@@ -731,6 +849,7 @@ export default function TradingJournal() {
           ...DEFAULT_SETTINGS,
           ...data,
           accounts: accs,
+          transfers: Array.isArray(data.transfers) ? data.transfers : [],
           defaultAccount: data.defaultAccount || (accs.find((a) => a.name.toLowerCase() === "personal")?.name || accs[0].name),
         };
         setSettings(nextSettings);
@@ -842,11 +961,17 @@ export default function TradingJournal() {
 
   const [selectedAccount, setSelectedAccount] = useState("All");
 
-  // 1. Filter trades by selected account first
+  // 1. Filter trades and transfers by selected account first
   const filteredByAccount = useMemo(() => {
     if (selectedAccount === "All") return trades;
     return trades.filter((t) => resolveTradeAccount(t, settings) === selectedAccount);
   }, [trades, selectedAccount, settings]);
+
+  const filteredTransfersByAccount = useMemo(() => {
+    const all = settings.transfers || [];
+    if (selectedAccount === "All") return all;
+    return all.filter((tr) => (tr.account || getDefaultAccountName(settings)) === selectedAccount);
+  }, [settings, selectedAccount]);
 
   // 2. Resolve settings per account (overriding startingBalance)
   const resolvedSettings = useMemo(() => {
@@ -858,29 +983,49 @@ export default function TradingJournal() {
     return settings;
   }, [settings, selectedAccount]);
 
-  const filteredByTime = useMemo(() => {
-    if (timeFilter === "All Time") return filteredByAccount;
+  const matchesTimeRange = useMemo(() => {
     const now = new Date();
     const today = now.toISOString().slice(0, 10);
     const start = (d) => new Date(now.getFullYear(), now.getMonth(), now.getDate() - d).toISOString().slice(0, 10);
-    return filteredByAccount.filter((t) => {
-      if (timeFilter === "Today") return t.date === today;
-      if (timeFilter === "Last 7 Days") return t.date >= start(7);
-      if (timeFilter === "Last 30 Days") return t.date >= start(30);
-      if (timeFilter === "This Month") return t.date.slice(0, 7) === today.slice(0, 7);
-      if (timeFilter === "YTD") return t.date.slice(0, 4) === today.slice(0, 4);
+    return (dateStr) => {
+      if (timeFilter === "All Time") return true;
+      const d = dateStr || "";
+      if (timeFilter === "Today") return d === today;
+      if (timeFilter === "Last 7 Days") return d >= start(7);
+      if (timeFilter === "Last 30 Days") return d >= start(30);
+      if (timeFilter === "This Month") return d.slice(0, 7) === today.slice(0, 7);
+      if (timeFilter === "YTD") return d.slice(0, 4) === today.slice(0, 4);
       if (timeFilter === "Custom") {
-        if (customStart && customEnd) return t.date >= customStart && t.date <= customEnd;
-        if (customStart) return t.date >= customStart;
-        if (customEnd) return t.date <= customEnd;
+        if (customStart && customEnd) return d >= customStart && d <= customEnd;
+        if (customStart) return d >= customStart;
+        if (customEnd) return d <= customEnd;
         return true;
       }
       return true;
-    });
-  }, [filteredByAccount, timeFilter, customStart, customEnd]);
+    };
+  }, [timeFilter, customStart, customEnd]);
 
-  const allTimeStats = useMemo(() => computeStats(filteredByAccount, resolvedSettings), [filteredByAccount, resolvedSettings]);
-  const stats = useMemo(() => computeStats(filteredByTime, resolvedSettings), [filteredByTime, resolvedSettings]);
+  const filteredByTime = useMemo(
+    () => (timeFilter === "All Time" ? filteredByAccount : filteredByAccount.filter((t) => matchesTimeRange(t.date))),
+    [filteredByAccount, timeFilter, matchesTimeRange]
+  );
+
+  const filteredTransfersByTime = useMemo(
+    () => (timeFilter === "All Time" ? filteredTransfersByAccount : filteredTransfersByAccount.filter((tr) => matchesTimeRange(tr.date))),
+    [filteredTransfersByAccount, timeFilter, matchesTimeRange]
+  );
+
+  const allTimeSettings = useMemo(
+    () => ({ ...resolvedSettings, activeTransfers: filteredTransfersByAccount }),
+    [resolvedSettings, filteredTransfersByAccount]
+  );
+  const timeFilteredSettings = useMemo(
+    () => ({ ...resolvedSettings, activeTransfers: filteredTransfersByTime }),
+    [resolvedSettings, filteredTransfersByTime]
+  );
+
+  const allTimeStats = useMemo(() => computeStats(filteredByAccount, allTimeSettings), [filteredByAccount, allTimeSettings]);
+  const stats = useMemo(() => computeStats(filteredByTime, timeFilteredSettings), [filteredByTime, timeFilteredSettings]);
   const insights = useMemo(() => generateInsights(stats), [stats]);
 
   const exportCSV = () => {
@@ -1097,9 +1242,14 @@ export default function TradingJournal() {
             <div style={{ fontFamily: FONT.mono, fontSize: 13, color: C.textFaint, padding: "4px 12px" }}>
               EQUITY {selectedAccount !== "All" ? <span style={{ fontSize: 10, color: C.textDim }}>({selectedAccount})</span> : ""}
             </div>
-            <div style={{ fontFamily: FONT.mono, fontSize: 18, fontWeight: 700, color: allTimeStats.currentEquity >= resolvedSettings.startingBalance ? C.green : C.red, padding: "0 12px" }}>
+            <div style={{ fontFamily: FONT.mono, fontSize: 18, fontWeight: 700, color: allTimeStats.netProfit >= 0 ? C.green : C.red, padding: "0 12px" }}>
               {fmt$(allTimeStats.currentEquity)}
             </div>
+            {allTimeStats.netTransfers !== 0 && (
+              <div style={{ fontFamily: FONT.mono, fontSize: 10.5, color: C.textDim, padding: "2px 12px 0" }}>
+                P&L: {allTimeStats.netProfit >= 0 ? "+" : ""}{fmt$(allTimeStats.netProfit)}
+              </div>
+            )}
             <button onClick={exportCSV} className="flex items-center gap-2 mt-4 w-full rounded-lg" style={{ padding: "8px 12px", background: "transparent", border: `1px solid ${C.border}`, color: C.textDim, fontSize: 12.5, cursor: "pointer" }}>
               <Download size={13} /> Export CSV
             </button>
@@ -1142,13 +1292,15 @@ export default function TradingJournal() {
               insights={insights} 
               timeFilter={timeFilter} 
               setTimeFilter={setTimeFilter} 
-              settings={resolvedSettings} 
+              settings={timeFilteredSettings} 
               customStart={customStart}
               setCustomStart={setCustomStart}
               customEnd={customEnd}
               setCustomEnd={setCustomEnd}
               selectedAccount={selectedAccount}
               setSelectedAccount={setSelectedAccount}
+              transfers={settings.transfers || []}
+              onUpdateTransfers={(nextTransfers) => persistSettings({ ...settings, transfers: nextTransfers })}
             />
           )}
           {page === "entry" && (
@@ -1171,12 +1323,165 @@ export default function TradingJournal() {
   );
 }
 
+/* ============================== TRANSFERS ============================== */
+function TransfersManager({ accounts = [], transfers = [], defaultAccount = "Personal", onChangeTransfers, filterAccount = "All" }) {
+  const C = React.useContext(ColorContext);
+  const inputStyle = getInputStyle(C);
+  const initialAcc = filterAccount !== "All" ? filterAccount : defaultAccount;
+  const [account, setAccount] = useState(initialAcc);
+  const [type, setType] = useState("deposit");
+  const [amount, setAmount] = useState("");
+  const [date, setDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [time, setTime] = useState(() => new Date().toTimeString().slice(0, 5));
+  const [note, setNote] = useState("");
+
+  useEffect(() => {
+    setAccount(filterAccount !== "All" ? filterAccount : defaultAccount);
+  }, [filterAccount, defaultAccount]);
+
+  const handleAdd = (e) => {
+    e.preventDefault();
+    const num = Number(amount);
+    if (!num || num <= 0) return;
+    const newTransfer = {
+      id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
+      account: account || defaultAccount,
+      type,
+      amount: num,
+      date: date || new Date().toISOString().slice(0, 10),
+      time: time || "00:00",
+      note: note.trim(),
+    };
+    onChangeTransfers([...transfers, newTransfer]);
+    setAmount("");
+    setNote("");
+  };
+
+  const visibleTransfers = [...transfers]
+    .filter((tr) => filterAccount === "All" || tr.account === filterAccount)
+    .sort((a, b) => `${b.date || ""}${b.time || ""}`.localeCompare(`${a.date || ""}${a.time || ""}`));
+
+  return (
+    <div>
+      <form onSubmit={handleAdd} className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-3 mb-5">
+        <div>
+          <label style={{ display: "block", fontSize: 11, color: C.textFaint, marginBottom: 4, textTransform: "uppercase" }}>Account</label>
+          <select style={inputStyle} value={account} onChange={(e) => setAccount(e.target.value)}>
+            {accounts.map((a) => <option key={a.name} value={a.name}>{a.name}</option>)}
+          </select>
+        </div>
+        <div>
+          <label style={{ display: "block", fontSize: 11, color: C.textFaint, marginBottom: 4, textTransform: "uppercase" }}>Type</label>
+          <div className="flex gap-2">
+            <button
+              type="button"
+              onClick={() => setType("deposit")}
+              className="flex-1 rounded-lg"
+              style={{
+                padding: "9px 10px",
+                fontSize: 12.5,
+                fontWeight: 600,
+                cursor: "pointer",
+                background: type === "deposit" ? C.greenDim : C.surface2,
+                color: type === "deposit" ? "#3B82F6" : C.textDim,
+                border: `1px solid ${type === "deposit" ? C.greenBorder : C.border}`,
+              }}
+            >
+              + Deposit
+            </button>
+            <button
+              type="button"
+              onClick={() => setType("withdrawal")}
+              className="flex-1 rounded-lg"
+              style={{
+                padding: "9px 10px",
+                fontSize: 12.5,
+                fontWeight: 600,
+                cursor: "pointer",
+                background: type === "withdrawal" ? C.redDim : C.surface2,
+                color: type === "withdrawal" ? C.red : C.textDim,
+                border: `1px solid ${type === "withdrawal" ? C.redBorder : C.border}`,
+              }}
+            >
+              - Withdraw
+            </button>
+          </div>
+        </div>
+        <div>
+          <label style={{ display: "block", fontSize: 11, color: C.textFaint, marginBottom: 4, textTransform: "uppercase" }}>Amount ($)</label>
+          <input type="number" step="any" min="0.01" placeholder="e.g. 50" style={inputStyle} value={amount} onChange={(e) => setAmount(e.target.value)} required />
+        </div>
+        <div>
+          <label style={{ display: "block", fontSize: 11, color: C.textFaint, marginBottom: 4, textTransform: "uppercase" }}>Date</label>
+          <input type="date" style={inputStyle} value={date} onChange={(e) => setDate(e.target.value)} />
+        </div>
+        <div>
+          <label style={{ display: "block", fontSize: 11, color: C.textFaint, marginBottom: 4, textTransform: "uppercase" }}>Time</label>
+          <input type="time" style={inputStyle} value={time} onChange={(e) => setTime(e.target.value)} />
+        </div>
+        <div>
+          <label style={{ display: "block", fontSize: 11, color: C.textFaint, marginBottom: 4, textTransform: "uppercase" }}>Note (Optional)</label>
+          <input type="text" placeholder="e.g. Top up capital" style={inputStyle} value={note} onChange={(e) => setNote(e.target.value)} />
+        </div>
+        <div className="sm:col-span-2 md:col-span-3 flex justify-end">
+          <button
+            type="submit"
+            className="flex items-center gap-1.5 rounded-lg"
+            style={{ padding: "8px 16px", background: C.amber, color: "#FFFFFF", fontWeight: 600, fontSize: 12.5, border: "none", cursor: "pointer" }}
+          >
+            <PlusCircle size={14} /> {type === "deposit" ? "Add Deposit" : "Record Withdrawal"}
+          </button>
+        </div>
+      </form>
+
+      {visibleTransfers.length > 0 ? (
+        <div className="flex flex-col gap-2 max-h-60 overflow-y-auto">
+          {visibleTransfers.map((tr) => {
+            const isWdr = tr.type === "withdrawal";
+            return (
+              <div
+                key={tr.id}
+                className="flex items-center justify-between gap-3 rounded-xl px-3 py-2.5"
+                style={{ background: C.surface2, border: `1px solid ${C.border}` }}
+              >
+                <div className="flex items-center gap-2.5 flex-wrap min-w-0">
+                  <span style={{ fontSize: 11, fontFamily: FONT.mono, color: C.textDim }}>{tr.date}</span>
+                  <span style={{ fontSize: 11, padding: "2px 8px", borderRadius: 20, background: C.surface, border: `1px solid ${C.border}`, color: C.text }}>
+                    {tr.account}
+                  </span>
+                  <span style={{ fontSize: 12, fontWeight: 600, fontFamily: FONT.mono, color: isWdr ? C.red : "#3B82F6" }}>
+                    {isWdr ? "-" : "+"}{fmt$(tr.amount)}
+                  </span>
+                  {tr.note && <span style={{ fontSize: 12, color: C.textFaint, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{tr.note}</span>}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => onChangeTransfers(transfers.filter((x) => x.id !== tr.id))}
+                  style={{ background: "transparent", border: "none", color: C.textDim, cursor: "pointer", padding: 4 }}
+                  title="Delete transfer"
+                >
+                  <Trash2 size={14} />
+                </button>
+              </div>
+            );
+          })}
+        </div>
+      ) : (
+        <div style={{ fontSize: 12.5, color: C.textFaint, textAlign: "center", padding: "14px 0", border: `1px dashed ${C.border}`, borderRadius: 10 }}>
+          No deposits or withdrawals recorded yet.
+        </div>
+      )}
+    </div>
+  );
+}
+
 /* ============================== DASHBOARD ============================== */
 const TIME_FILTERS = ["Today","Last 7 Days","Last 30 Days","This Month","YTD","All Time","Custom"];
 
-function DashboardPage({ stats, insights, timeFilter, setTimeFilter, settings, customStart, setCustomStart, customEnd, setCustomEnd, selectedAccount, setSelectedAccount }) {
+function DashboardPage({ stats, insights, timeFilter, setTimeFilter, settings, customStart, setCustomStart, customEnd, setCustomEnd, selectedAccount, setSelectedAccount, transfers = [], onUpdateTransfers }) {
   const C = React.useContext(ColorContext);
   const [activeTab, setActiveTab] = React.useState("dashboard");
+  const [fundsOpen, setFundsOpen] = React.useState(false);
 
   const pieData = [
     { name: "Wins", value: stats.wins.length, color: C.green },
@@ -1219,6 +1524,25 @@ function DashboardPage({ stats, insights, timeFilter, setTimeFilter, settings, c
             <option key={acc.name} value={acc.name}>{acc.name}</option>
           ))}
         </select>
+
+        <button
+          type="button"
+          onClick={() => setFundsOpen(true)}
+          className="flex items-center gap-1.5 rounded-xl"
+          style={{
+            padding: "6px 12px",
+            background: C.surface2,
+            border: `1px solid ${C.border}`,
+            color: C.text,
+            fontSize: 12,
+            fontFamily: FONT.body,
+            fontWeight: 500,
+            cursor: "pointer",
+          }}
+          title="Record deposits or withdrawals without affecting trading P&L"
+        >
+          <Wallet size={13} style={{ color: "#3B82F6" }} /> Deposit / Withdraw
+        </button>
 
         {/* Tab Switcher */}
         <div className="flex items-center gap-1 p-1 rounded-xl" style={{ background: C.surface2, border: `1px solid ${C.border}` }}>
@@ -1281,9 +1605,46 @@ function DashboardPage({ stats, insights, timeFilter, setTimeFilter, settings, c
     </div>
   );
 
+  const fundsModal = fundsOpen && (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/65 backdrop-blur-sm"
+      onClick={() => setFundsOpen(false)}
+    >
+      <div
+        className="w-full max-w-xl rounded-2xl p-5"
+        style={{ background: C.surface, border: `1px solid ${C.border}` }}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex items-center justify-between mb-3">
+          <div>
+            <h3 style={{ fontFamily: FONT.display, fontSize: 17, fontWeight: 700, color: C.text }}>Account Deposits & Withdrawals</h3>
+            <p style={{ fontFamily: FONT.body, fontSize: 12, color: C.textDim, marginTop: 2 }}>
+              Updates your account equity without counting transfers as trading profit or loss.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => setFundsOpen(false)}
+            style={{ background: "transparent", border: "none", color: C.textDim, cursor: "pointer", padding: 4 }}
+          >
+            <X size={18} />
+          </button>
+        </div>
+        <TransfersManager
+          accounts={settings.accounts || []}
+          transfers={transfers}
+          defaultAccount={getDefaultAccountName(settings)}
+          filterAccount={selectedAccount}
+          onChangeTransfers={onUpdateTransfers}
+        />
+      </div>
+    </div>
+  );
+
   if (stats.total === 0) {
     return (
       <div>
+        {fundsModal}
         {header}
         <div className="flex flex-col items-center justify-center rounded-2xl" style={{ minHeight: 380, border: `1px dashed ${C.border}`, background: C.surface }}>
           <BarChart3 size={32} style={{ color: C.textFaint }} className="mb-4" />
@@ -1300,11 +1661,12 @@ function DashboardPage({ stats, insights, timeFilter, setTimeFilter, settings, c
 
   return (
     <div>
+      {fundsModal}
       {header}
 
       {/* KPI GRID */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 mb-5">
-        <KpiCard label="Net Profit" value={fmt$(stats.netProfit)} icon={Wallet} tone={stats.netProfit >= 0 ? "up" : "down"} sub={`Total trades : ${stats.total} `} />
+        <KpiCard label="Net Profit" value={fmt$(stats.netProfit)} icon={Wallet} tone={stats.netProfit >= 0 ? "up" : "down"} sub={`Total trades : ${stats.total}${stats.netTransfers !== 0 ? " · Excl. transfers" : ""}`} />
         <KpiCard label="Win Rate" value={`${stats.winRate.toFixed(1)}%`} icon={Target} sub={`${stats.wins.length} W / ${stats.losses.length} L / ${stats.breakevens.length} BE`} />
         <KpiCard label="Profit Factor" value={isFinite(stats.profitFactor) ? stats.profitFactor.toFixed(2) : "∞"} icon={Gauge} />
         <KpiCard label="Max Drawdown" value={fmt$(-stats.maxDD)} icon={TrendingDown} tone="down" />
@@ -1345,6 +1707,9 @@ function DashboardPage({ stats, insights, timeFilter, setTimeFilter, settings, c
                 <Row label="Recovery Factor" value={isFinite(stats.recoveryFactor) ? stats.recoveryFactor.toFixed(2) : "∞"} />
                 <Row label="Avg Position Size" value={fmt$(stats.avgPositionSize)} />
                 <Row label="Monthly Goal" value={`${fmt$(settings.monthlyGoal)}`} />
+                {(stats.totalDeposits > 0 || stats.totalWithdrawals > 0) && (
+                  <Row label="Net Transfers" value={`${stats.netTransfers >= 0 ? "+" : ""}${fmt$(stats.netTransfers)}`} />
+                )}
               </div>
             </Card>
             <Card style={{ padding: 18 }}>
@@ -2061,6 +2426,19 @@ function SettingsPage({ settings, onSave }) {
         >
           <PlusCircle size={14} /> Add Account
         </button>
+      </Card>
+
+      <Card style={{ padding: 22, marginTop: 20 }}>
+        <SectionTitle icon={Wallet}>Account Deposits & Withdrawals</SectionTitle>
+        <p style={{ fontFamily: FONT.body, fontSize: 13, color: C.textDim, marginBottom: 16 }}>
+          Log capital added to or withdrawn from your accounts (such as topping up a Personal account). Transfers adjust equity without inflating or distorting trading profit. Click Save All Settings below after editing here.
+        </p>
+        <TransfersManager
+          accounts={local.accounts || []}
+          transfers={local.transfers || []}
+          defaultAccount={activeDefaultAccount}
+          onChangeTransfers={(nextTransfers) => setLocal({ ...local, transfers: nextTransfers })}
+        />
       </Card>
 
       <div className="flex justify-end mt-5">

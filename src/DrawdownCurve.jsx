@@ -1,33 +1,19 @@
 import React from "react";
 import { ResponsiveContainer, AreaChart, Area, XAxis, YAxis, CartesianGrid, Tooltip } from "recharts";
 import { Activity } from "lucide-react";
-import { ColorContext, FONT, Card, SectionTitle } from "./App";
+import { ColorContext, FONT, Card, SectionTitle, buildEquityTimeline } from "./App";
 
 export default function DrawdownCurve({ trades, settings }) {
   const C = React.useContext(ColorContext);
 
   const data = React.useMemo(() => {
     const startingBalance = settings.startingBalance !== undefined && settings.startingBalance !== "" ? Number(settings.startingBalance) : 1000;
-    let currentEquity = startingBalance;
-    let peak = startingBalance;
-    const curve = [{ label: "Start", drawdown: 0, equity: Number(startingBalance.toFixed(2)) }];
-
-    const sortedTrades = [...trades].sort((a, b) => (a.date + (a.entryTime || "")).localeCompare(b.date + (b.entryTime || "")));
-
-    sortedTrades.forEach((t, idx) => {
-      currentEquity += Number(t.pnl) || 0;
-      if (currentEquity > peak) {
-        peak = currentEquity;
-      }
-      const dd = peak > 0 ? ((currentEquity - peak) / peak) * 100 : 0;
-      curve.push({
-        label: `Tr-${idx + 1}`,
-        drawdown: Number(dd.toFixed(2)),
-        equity: Number(currentEquity.toFixed(2)),
-      });
-    });
-
-    return curve;
+    const { tradeTimeline } = buildEquityTimeline(trades, settings.activeTransfers || [], startingBalance);
+    return tradeTimeline.map((p) => ({
+      label: p.isStart ? "Start" : `Tr-${p.tradeIndex}`,
+      drawdown: p.drawdown,
+      equity: p.equity,
+    }));
   }, [trades, settings]);
 
   const CustomChartTooltip = ({ active, payload }) => {
